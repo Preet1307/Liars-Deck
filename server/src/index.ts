@@ -12,7 +12,7 @@ const store = await makeStore();
 const app = express(), server = http.createServer(app);
 const origin = process.env.CLIENT_ORIGIN || false;
 app.use(cors({ origin })); app.use(express.json({ limit: '4kb' }));
-const io = new Server(server, { cors: { origin }, maxHttpBufferSize: 1e4 });
+const io = new Server(server, { cors: { origin }, maxHttpBufferSize: 1e5 });
 
 /* ---------- auth ---------- */
 type U = { id: string; name: string; guest: boolean };
@@ -48,15 +48,18 @@ app.get('/api/me', async (req, res) => {
   res.json({ user: { ...u, avatar: rec?.avatar ?? 0 }, history, wins: history.filter(h => h.won).length, games: history.length });
 });
 app.get('/api/leaderboard', async (_req, res) => res.json(await store.board()));
+const DEFAULT_ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+const ICE_SERVERS = (() => { try { const v = process.env.ICE_SERVERS ? JSON.parse(process.env.ICE_SERVERS) : null; return Array.isArray(v) && v.length ? v : DEFAULT_ICE; } catch { console.warn('Invalid ICE_SERVERS JSON; using default STUN'); return DEFAULT_ICE; } })();
+app.get('/api/rtc-config', (_req, res) => res.json({ iceServers: ICE_SERVERS }));
 app.use(express.static(path.join(process.cwd(), 'client')));
 
 /* ---------- rooms ---------- */
-interface Member { id: string; name: string; avatar: number; ready: boolean; connected: boolean; bot?: number; sid?: string; dcAt?: number }
+interface Member { id: string; name: string; avatar: number; ready: boolean; connected: boolean; voice?: boolean; bot?: number; sid?: string; dcAt?: number }
 interface Room { code: string; host: string; pub: boolean; danger: number; members: Member[]; match?: Match; status: 'lobby' | 'playing' | 'over' }
 const rooms = new Map<string, Room>(), userRoom = new Map<string, string>();
 const ALPHA = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const newCode = () => { for (;;) { const c = Array.from({ length: 5 }, () => ALPHA[Math.floor(Math.random() * ALPHA.length)]).join(''); if (!rooms.has(c)) return c; } };
-const roomView = (r: Room) => ({ code: r.code, host: r.host, status: r.status, danger: r.danger, members: r.members.map(m => ({ id: m.id, name: m.name, avatar: m.avatar, ready: m.ready, connected: m.connected, bot: m.bot !== undefined })) });
+const roomView = (r: Room) => ({ code: r.code, host: r.host, status: r.status, danger: r.danger, members: r.members.map(m => ({ id: m.id, name: m.name, avatar: m.avatar, ready: m.ready, connected: m.connected, voice: !!m.voice, bot: m.bot !== undefined })) });
 const pushRoom = (r: Room) => io.to(r.code).emit('room', roomView(r));
 const humans = (r: Room) => r.members.filter(m => m.bot === undefined);
 function addBot(r: Room) { const used = r.members.map(m => m.bot); const i = [0, 1, 2, 3].find(k => !used.includes(k)); if (i === undefined) return; r.members.push({ id: 'bot_' + i + r.code, name: PERS[i].n, avatar: PERS[i].av, ready: true, connected: true, bot: i }); }
@@ -74,6 +77,7 @@ function startMatch(r: Room) {
 }
 function removeMember(r: Room, id: string) {
   const m = r.members.find(x => x.id === id); if (!m) return;
+  if (m.voice) io.to(r.code).emit('rtc:peer', { id: m.id, on: false });
   r.members = r.members.filter(x => x !== m); userRoom.delete(id);
   if (r.match && r.status === 'playing') r.match.replaceWithBot(id);
   if (!humans(r).length) return destroy(r);
@@ -83,7 +87,7 @@ function removeMember(r: Room, id: string) {
 function joinRoom(r: Room, s: Socket) {
   const u: U = s.data.user, ex = r.members.find(m => m.id === u.id);
   if (!ex) { if (r.status !== 'lobby') throw new Error('That match has already started'); if (r.members.length >= 4) throw new Error('Room is full'); r.members.push({ id: u.id, name: u.name, avatar: 0, ready: false, connected: true, sid: s.id }); }
-  else { ex.sid = s.id; ex.connected = true; ex.dcAt = undefined; r.match?.setConnected(u.id, true); }
+  else { if (ex.voice) { ex.voice = false; io.to(r.code).emit('rtc:peer', { id: ex.id, on: false }); } ex.sid = s.id; ex.connected = true; ex.dcAt = undefined; r.match?.setConnected(u.id, true); }
   userRoom.set(u.id, r.code); s.join(r.code); pushRoom(r); if (r.match) s.emit('state', r.match.view(u.id));
 }
 const ctx = (s: Socket) => { const u: U = s.data.user, r = rooms.get(userRoom.get(u.id) || ''); return { u, r, m: r?.members.find(x => x.id === u.id) }; };
@@ -117,7 +121,7 @@ io.on('connection', socket => {
     if (userRoom.has(u.id) && userRoom.get(u.id) !== d.code) throw new Error('Leave your current room first');
     const r = rooms.get(d.code); if (!r) throw new Error('No room with that code'); joinRoom(r, socket); return { ok: true, code: r.code };
   });
-  on('room:leave', z.object({}), () => { const { r, m } = need(); socket.leave(r.code); removeMember(r, m.id); socket.emit('room', null); });
+  on('room:leave', z.object({}), () => { const { r, m } = need(); if (m.voice) { m.voice = false; io.to(r.code).emit('rtc:peer', { id: m.id, on: false }); } socket.leave(r.code); removeMember(r, m.id); socket.emit('room', null); });
   on('room:ready', z.object({ ready: z.boolean() }), d => { const { r, m } = need(); if (r.status !== 'lobby') throw new Error('Match in progress'); m.ready = d.ready; pushRoom(r); });
   on('room:profile', z.object({ avatar: z.number().int().min(0).max(5) }), d => { const { r, m } = need(); if (r.status === 'playing') throw new Error('Match in progress'); m.avatar = d.avatar; if (!u.guest) void store.setAvatar(u.id, d.avatar); pushRoom(r); });
   on('room:addBot', z.object({}), () => { const { r } = need(); if (r.host !== u.id || r.status !== 'lobby') throw new Error('Only the host can add bots in the lobby'); if (r.members.length >= 4) throw new Error('Room is full'); addBot(r); pushRoom(r); });
@@ -130,12 +134,34 @@ io.on('connection', socket => {
   on('game:play', z.object({ cards: z.array(z.number().int()).min(1).max(3) }), d => { const { m, i } = seat(); const e = m.play(i, d.cards); return e ? { ok: false, error: e } : { ok: true }; });
   on('game:liar', z.object({}), () => { const { m, i } = seat(); const e = m.challenge(i); return e ? { ok: false, error: e } : { ok: true }; });
   on('chat:send', z.object({ text: z.string().trim().min(1).max(200) }), d => {
-    const { r } = need(); const now = Date.now(); if (now - (socket.data.lastChat || 0) < 800) throw new Error('Slow down'); socket.data.lastChat = now;
-    io.to(r.code).emit('chat', { name: u.name, text: d.text });
+    const { r, m } = need(); const now = Date.now(); if (now - (socket.data.lastChat || 0) < 800) throw new Error('Slow down'); socket.data.lastChat = now;
+    io.to(r.code).emit('chat', { id: u.id, name: u.name, avatar: m.avatar, text: d.text, ts: now });
   });
+  const sdpS = z.object({ type: z.enum(['offer', 'answer', 'pranswer', 'rollback']), sdp: z.string().max(40000).optional() });
+  const iceS = z.object({ candidate: z.string().max(4000), sdpMid: z.string().nullable().optional(), sdpMLineIndex: z.number().int().nullable().optional(), usernameFragment: z.string().nullable().optional() });
+  const rtcPeer = (to: string) => {
+    const { r, m } = need(); if (!m.voice) throw new Error('Join voice first');
+    const t = r.members.find(x => x.id === to && x.bot === undefined && x.connected && x.voice && x.sid);
+    if (!t || !t.sid) throw new Error('Peer is not in voice');
+    return { t };
+  };
+  on('rtc:join', z.object({}), () => {
+    const { r, m } = need();
+    const peers = r.members.filter(x => x.id !== m.id && x.bot === undefined && x.connected && x.voice).map(x => x.id);
+    m.voice = true; pushRoom(r); socket.to(r.code).emit('rtc:peer', { id: m.id, on: true });
+    return { ok: true, peers };
+  });
+  on('rtc:leave', z.object({}), () => {
+    const { r, m } = need();
+    if (m.voice) { m.voice = false; pushRoom(r); socket.to(r.code).emit('rtc:peer', { id: m.id, on: false }); }
+  });
+  on('rtc:offer', z.object({ to: z.string().min(1).max(64), sdp: sdpS }), d => { const { t } = rtcPeer(d.to); io.to(t.sid!).emit('rtc:offer', { from: u.id, sdp: d.sdp }); });
+  on('rtc:answer', z.object({ to: z.string().min(1).max(64), sdp: sdpS }), d => { const { t } = rtcPeer(d.to); io.to(t.sid!).emit('rtc:answer', { from: u.id, sdp: d.sdp }); });
+  on('rtc:ice', z.object({ to: z.string().min(1).max(64), candidate: iceS }), d => { const { t } = rtcPeer(d.to); io.to(t.sid!).emit('rtc:ice', { from: u.id, candidate: d.candidate }); });
   socket.on('disconnect', () => {
     const { r, m } = ctx(socket); if (!r || !m || m.sid !== socket.id) return; // a newer socket already took over
-    m.connected = false; m.dcAt = Date.now(); r.match?.setConnected(m.id, false); pushRoom(r);
+    m.connected = false; m.dcAt = Date.now(); if (m.voice) { m.voice = false; socket.to(r.code).emit('rtc:peer', { id: m.id, on: false }); }
+    r.match?.setConnected(m.id, false); pushRoom(r);
   });
 });
 setInterval(() => { // drop abandoned players and rooms

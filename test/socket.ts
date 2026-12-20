@@ -13,5 +13,13 @@ let st: any, over = false; s.on('state', v => { st = v; act(); }); s.on('ev', (e
 function act() { if (!st || st.phase !== 'turn') return; const me = st.players.findIndex((p: any) => p.id === reg.user.id); if (st.turn !== me) return; if (st.mustLiar || (st.last && Math.random() < .4)) ack('game:liar'); else ack('game:play', { cards: [0] }); }
 const r = await ack('room:create', { bots: 2, danger: .33, autostart: true }); assert.ok(r.ok);
 assert.equal((await ack('game:liar')).ok, false, 'cannot liar when it is not your turn or nothing to challenge');
+const rtcCfg = await j('rtc-config'); assert.ok(Array.isArray(rtcCfg.iceServers) && rtcCfg.iceServers.length >= 1, 'rtc config');
+let gotChat: any = null; s.once('chat', c => gotChat = c);
+assert.ok((await ack('chat:send', { text: 'hello table' })).ok, 'chat send');
+await new Promise(r => setTimeout(r, 80)); assert.equal(gotChat?.text, 'hello table'); assert.ok(typeof gotChat?.ts === 'number');
+assert.equal((await ack('rtc:offer', { to: 'nobody', sdp: { type: 'offer', sdp: 'v=0' } })).ok, false, 'cannot signal before joining voice');
+const vj = await ack('rtc:join'); assert.ok(vj.ok && Array.isArray(vj.peers), 'rtc join');
+assert.equal((await ack('rtc:offer', { to: 'nobody', sdp: { type: 'offer', sdp: 'v=0' } })).ok, false, 'cannot signal unknown peer');
+assert.ok((await ack('rtc:leave')).ok, 'rtc leave');
 const t0 = Date.now(); while (!over && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 100)); assert.ok(over, 'match finished');
 const lb = await j('leaderboard'); assert.ok(Array.isArray(lb)); console.log('socket OK'); s.close(); srv.kill(); process.exit(0);
