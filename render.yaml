@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: liars-deck
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install --include=dev && npm run db:generate && npm run build
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
