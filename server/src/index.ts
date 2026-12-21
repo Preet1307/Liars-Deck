@@ -49,8 +49,33 @@ app.get('/api/me', async (req, res) => {
 });
 app.get('/api/leaderboard', async (_req, res) => res.json(await store.board()));
 const DEFAULT_ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
-const ICE_SERVERS = (() => { try { const v = process.env.ICE_SERVERS ? JSON.parse(process.env.ICE_SERVERS) : null; return Array.isArray(v) && v.length ? v : DEFAULT_ICE; } catch { console.warn('Invalid ICE_SERVERS JSON; using default STUN'); return DEFAULT_ICE; } })();
-app.get('/api/rtc-config', (_req, res) => res.json({ iceServers: ICE_SERVERS }));
+const ICE_SERVERS = (() => {
+  const list: Record<string, unknown>[] = [];
+  if (process.env.ICE_SERVERS) {
+    try {
+      const v = JSON.parse(process.env.ICE_SERVERS);
+      if (Array.isArray(v) && v.length) list.push(...v);
+    } catch {
+      console.warn('Invalid ICE_SERVERS JSON; using default STUN');
+    }
+  }
+  if (!list.length) list.push(...DEFAULT_ICE);
+  if (process.env.TURN_URL) {
+    const urls = process.env.TURN_URL.split(',').map(s => s.trim()).filter(Boolean);
+    if (urls.length) {
+      const entry: Record<string, unknown> = { urls };
+      if (process.env.TURN_USERNAME) entry.username = process.env.TURN_USERNAME;
+      if (process.env.TURN_CREDENTIAL) entry.credential = process.env.TURN_CREDENTIAL;
+      list.push(entry);
+    }
+  }
+  return list;
+})();
+const HAS_TURN = ICE_SERVERS.some(s => {
+  const u = (s as { urls?: string | string[] }).urls;
+  return (Array.isArray(u) ? u : [u]).some(x => typeof x === 'string' && /^turns?:/i.test(x));
+});
+app.get('/api/rtc-config', (_req, res) => res.json({ iceServers: ICE_SERVERS, hasTurn: HAS_TURN }));
 app.use(express.static(path.join(process.cwd(), 'client')));
 
 /* ---------- rooms ---------- */

@@ -63,6 +63,9 @@ input[type=text],input[type=password]{font:15px Inter,sans-serif;background:#140
 #bChat .badge.h{display:none}
 #ptt.live{background:#8b1724;border-color:#ff7b6b;color:#fff;box-shadow:0 0 14px rgba(229,72,58,.65)}
 #ptt.out{opacity:.45;border-color:#5a4a42;color:#a09086;cursor:not-allowed}
+#vstat{font:500 11px Inter,sans-serif;color:#b9a98a;background:rgba(12,6,9,.78);border:1px solid #4a3a22;padding:5px 8px;border-radius:2px;white-space:nowrap}
+#vstat.ok{color:#6ee7b7;border-color:#2d6a56}#vstat.bad{color:#ff8a78;border-color:#8b1724}
+#audios{position:fixed;width:0;height:0;overflow:hidden;pointer-events:none}
 #chatBox{position:fixed;top:52px;left:10px;width:min(320px,calc(100vw - 20px));max-height:min(360px,52vh);z-index:6;display:flex;flex-direction:column;background:rgba(12,6,9,.94);border:1px solid #5a4624;border-radius:3px;box-shadow:0 12px 32px rgba(0,0,0,.65);pointer-events:auto}
 #chatBox .ch{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid #332518;text-align:left}
 #chatBox .ch b{font:600 12px Cinzel,serif;letter-spacing:.12em;color:var(--gold2);display:block}
@@ -96,13 +99,14 @@ input[type=text],input[type=password]{font:15px Inter,sans-serif;background:#140
  <button class="b s" id="bChat" aria-expanded="false">CHAT<span id="chatBadge" class="badge h">0</span></button>
  <button class="b s" id="bVoice">JOIN VOICE</button>
  <button class="b s h" id="ptt" type="button" title="Hold V or press and hold to talk">HOLD V TO TALK</button>
+ <span id="vstat" class="h"></span>
 </div>
 <div id="chatBox" class="h" role="region" aria-label="Temporary room chat">
  <div class="ch"><div><b>ROOM CHAT</b><small>Temporary · clears in 5m or on leave</small></div><button id="bChatX" type="button" aria-label="Close chat">×</button></div>
  <div id="chatMsgs"><div class="cm empty">No messages yet. Say hi or bluff away.</div></div>
  <form id="chatForm"><input id="ci" type="text" maxlength="200" placeholder="Temporary message…" autocomplete="off"><button class="b s" type="submit">SEND</button></form>
 </div>
-<div id="audios" class="h"></div>
+<div id="audios"></div>
 <div id="msg" class="ov h"></div>
 <div id="auth" class="ov h"><h1>LIAR’S DECK</h1><div class="tag">Sign in to play online</div>
  <input id="an" type="text" placeholder="Name" maxlength="20" autocomplete="username"><input id="ap" type="password" placeholder="Password (8+ characters)" autocomplete="current-password">
@@ -243,7 +247,7 @@ $('#again').onclick=()=>go('game:rematch');$('#toMenu').onclick=$('#bMenu').oncl
 /* ---------- temporary chat & push-to-talk WebRTC voice ---------- */
 const CHAT_TTL=5*60*1000,CHAT_MAX=40;
 let chatMsgs=[],chatOpen=false,chatUnread=0,lastRoomCode='',lastRoomStatus='';
-let voiceOn=false,localStream=null,rtcCfg={iceServers:[{urls:['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302']}]},pcs=new Map(),iceQ=new Map(),audios=new Map(),analysers=new Map(),mutedPeers=new Set(),speaking=new Set(),pttHeld=false,vAC=null,localAnalyser=null,spkTimer=null;
+let voiceOn=false,localStream=null,rtcCfg={iceServers:[{urls:['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302']}]},hasTurn=false,pcs=new Map(),iceQ=new Map(),audios=new Map(),analysers=new Map(),mutedPeers=new Set(),speaking=new Set(),restarted=new Set(),blockedAudio=false,pttHeld=false,vAC=null,localAnalyser=null,spkTimer=null;
 const fmtTime=ts=>{const d=new Date(ts||Date.now());return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')};
 function clearChat(){chatMsgs=[];chatUnread=0;renderChat()}
 function pruneChat(){const cut=Date.now()-CHAT_TTL,n=chatMsgs.length;chatMsgs=chatMsgs.filter(m=>m.ts>cut);if(chatMsgs.length!==n)renderChat()}
@@ -269,6 +273,20 @@ $('#chatForm').addEventListener('submit',async e=>{e.preventDefault();const inp=
 const isTyping=el=>el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA'||el.tagName==='SELECT'||el.isContentEditable);
 const isMeDead=()=>!!(room&&room.status==='playing'&&S&&S.phase!=='over'&&myIdx>=0&&P[myIdx]&&!P[myIdx].alive);
 const isPeerDead=id=>!!(room&&room.status==='playing'&&S&&S.phase!=='over'&&S.players.some(p=>p.id===id&&!p.alive));
+const sdpJson=d=>d?{type:d.type,sdp:d.sdp}:null;
+function unlockAudio(){if(vAC&&vAC.state==='suspended')vAC.resume().catch(()=>{});
+ let still=false;audios.forEach(a=>{if(a.paused){a.play().catch(()=>{still=true})}});
+ if(blockedAudio&&!still){blockedAudio=false;updateVoiceStatus()}}
+['pointerdown','keydown'].forEach(ev=>addEventListener(ev,()=>{if(voiceOn)unlockAudio()},{passive:true}));
+function updateVoiceStatus(){const el=$('#vstat');if(!el)return;
+ if(!voiceOn){el.classList.add('h');el.className='h';return}
+ el.classList.remove('h');
+ if(blockedAudio){el.textContent='Click anywhere for audio';el.className='bad';return}
+ const total=pcs.size;if(!total){el.textContent='Waiting for peers';el.className='';return}
+ let ok=0,bad=0;pcs.forEach(pc=>{const st=pc.connectionState||pc.iceConnectionState;if(st==='connected'||pc.iceConnectionState==='connected'||pc.iceConnectionState==='completed')ok++;else if(st==='failed'||pc.iceConnectionState==='failed')bad++});
+ if(bad){el.textContent=hasTurn?'Voice failed':'Failed (needs TURN)';el.className='bad'}
+ else if(ok===total){el.textContent=`Voice ${ok}/${total}`;el.className='ok'}
+ else{el.textContent=`Connecting ${ok}/${total}…`;el.className=''}}
 function syncMicTrack(){const dead=isMeDead(),live=voiceOn&&pttHeld&&!dead;
  if(localStream)localStream.getAudioTracks().forEach(t=>t.enabled=live);
  const ptt=$('#ptt');ptt.classList.toggle('h',!voiceOn);ptt.classList.toggle('live',live);ptt.classList.toggle('out',dead);
@@ -277,41 +295,69 @@ function syncPeerMutes(){audios.forEach((a,id)=>{a.muted=mutedPeers.has(id)||isP
 function setPTT(on){if(!voiceOn){pttHeld=false;return}if(on&&isMeDead()){pttHeld=false;syncMicTrack();return}pttHeld=!!on;syncMicTrack()}
 async function joinVoice(){if(voiceOn||!room)return;
  if(!navigator.mediaDevices?.getUserMedia)return err('Microphone not supported in this browser');
- try{const cfg=await api('rtc-config');if(cfg?.iceServers?.length)rtcCfg=cfg}catch(e){}
+ try{vAC=vAC||new AudioContext();vAC.resume?.()}catch(e){}
+ try{const cfg=await api('rtc-config');if(cfg?.iceServers?.length){rtcCfg={iceServers:cfg.iceServers};hasTurn=!!cfg.hasTurn}}catch(e){}
  try{localStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})}
  catch(e){return err('Microphone permission denied')}
  localStream.getAudioTracks().forEach(t=>t.enabled=false);
  try{vAC=vAC||new AudioContext();vAC.resume?.();const src=vAC.createMediaStreamSource(localStream),an=vAC.createAnalyser();an.fftSize=256;src.connect(an);localAnalyser=an}catch(e){}
- voiceOn=true;$('#bVoice').textContent='LEAVE VOICE';$('#bVoice').classList.add('on');syncMicTrack();
+ voiceOn=true;blockedAudio=false;$('#bVoice').textContent='LEAVE VOICE';$('#bVoice').classList.add('on');syncMicTrack();updateVoiceStatus();
  const r=await emit('rtc:join');if(!r.ok){leaveVoice(false);return err(r.error)}
- (r.peers||[]).forEach(pid=>makePC(pid,true));
+ (r.peers||[]).forEach(pid=>makePC(pid,true));updateVoiceStatus();
  if(!spkTimer)spkTimer=setInterval(pollSpeaking,120)}
-function closePeer(id){const pc=pcs.get(id);if(pc){try{pc.close()}catch(e){}pcs.delete(id)}
- iceQ.delete(id);analysers.delete(id);speaking.delete(id);
+function closePeer(id,dropIce=true){const pc=pcs.get(id);if(pc){pc.onconnectionstatechange=null;pc.oniceconnectionstatechange=null;pc.onicecandidate=null;pc.ontrack=null;try{pc.close()}catch(e){}pcs.delete(id)}
+ if(dropIce){iceQ.delete(id);restarted.delete(id)}analysers.delete(id);speaking.delete(id);
  const a=audios.get(id);if(a){a.srcObject=null;a.remove();audios.delete(id)}}
 function leaveVoice(notify=true){if(notify&&voiceOn&&sock?.connected)emit('rtc:leave');
- voiceOn=false;pttHeld=false;localAnalyser=null;
+ voiceOn=false;pttHeld=false;localAnalyser=null;blockedAudio=false;
  if(spkTimer){clearInterval(spkTimer);spkTimer=null}
- [...pcs.keys()].forEach(closePeer);speaking.clear();
+ [...new Set([...pcs.keys(),...iceQ.keys()])].forEach(id=>closePeer(id,true));speaking.clear();
  if(localStream){localStream.getTracks().forEach(t=>t.stop());localStream=null}
- $('#bVoice').textContent='JOIN VOICE';$('#bVoice').classList.remove('on');syncMicTrack();updateVoiceUI()}
-async function makePC(peerId,initiator){closePeer(peerId);const pc=new RTCPeerConnection(rtcCfg);pcs.set(peerId,pc);iceQ.set(peerId,[]);
+ $('#bVoice').textContent='JOIN VOICE';$('#bVoice').classList.remove('on');syncMicTrack();updateVoiceUI();updateVoiceStatus()}
+async function sendOffer(pc,peerId,iceRestart=false){const off=await pc.createOffer(iceRestart?{iceRestart:true}:undefined);
+ await pc.setLocalDescription(off);if(!voiceOn||pcs.get(peerId)!==pc)return;
+ const r=await emit('rtc:offer',{to:peerId,sdp:sdpJson(pc.localDescription)});
+ if(r&&!r.ok)log('Voice offer failed: '+r.error)}
+async function makePC(peerId,initiator,dropIce=false){closePeer(peerId,dropIce);const pc=new RTCPeerConnection(rtcCfg);pcs.set(peerId,pc);
+ if(!iceQ.has(peerId))iceQ.set(peerId,[]);
  if(localStream)localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
- pc.onicecandidate=e=>{if(e.candidate&&voiceOn)emit('rtc:ice',{to:peerId,candidate:e.candidate.toJSON()})};
+ pc.onicecandidate=e=>{if(e.candidate&&voiceOn)emit('rtc:ice',{to:peerId,candidate:e.candidate.toJSON()}).then(r=>{if(r&&!r.ok)log('Voice ICE error: '+r.error)})};
  pc.ontrack=e=>{const st=e.streams[0]||new MediaStream([e.track]);let a=audios.get(peerId);
-  if(!a){a=document.createElement('audio');a.autoplay=true;a.playsInline=true;$('#audios').appendChild(a);audios.set(peerId,a)}
-  a.srcObject=st;a.muted=mutedPeers.has(peerId)||isPeerDead(peerId);a.play().catch(()=>{});
+  if(!a){a=document.createElement('audio');a.autoplay=true;a.playsInline=true;a.volume=1;$('#audios').appendChild(a);audios.set(peerId,a)}
+  a.srcObject=st;a.muted=mutedPeers.has(peerId)||isPeerDead(peerId);
+  a.play().catch(()=>{blockedAudio=true;updateVoiceStatus()});
   try{vAC=vAC||new AudioContext();vAC.resume?.();const src=vAC.createMediaStreamSource(st),an=vAC.createAnalyser();an.fftSize=256;src.connect(an);analysers.set(peerId,an)}catch(err){}};
- pc.onconnectionstatechange=()=>{if(pc.connectionState==='failed'||pc.connectionState==='closed')closePeer(peerId)};
- if(initiator){const off=await pc.createOffer();await pc.setLocalDescription(off);emit('rtc:offer',{to:peerId,sdp:pc.localDescription})}}
+ const onState=()=>{if(pcs.get(peerId)!==pc)return;
+  const cs=pc.connectionState,is=pc.iceConnectionState;
+  if(cs==='connected'||is==='connected'||is==='completed')restarted.delete(peerId);
+  if(cs==='failed'||is==='failed'){
+   if(!restarted.has(peerId)&&user.id>peerId){restarted.add(peerId);sendOffer(pc,peerId,true).catch(()=>{});return}
+   err(hasTurn?'Voice connection failed with a player':'Voice failed (NAT/firewall blocked P2P — TURN server needed)')}
+  updateVoiceStatus()};
+ pc.onconnectionstatechange=onState;pc.oniceconnectionstatechange=onState;
+ updateVoiceStatus();
+ if(initiator){try{await sendOffer(pc,peerId,false)}catch(e){log('Voice error: '+e.message)}}}
 function flushIce(id){const pc=pcs.get(id),q=iceQ.get(id);if(!pc||!pc.remoteDescription||!q)return;
- while(q.length)pc.addIceCandidate(new RTCIceCandidate(q.shift())).catch(()=>{})}
-function onRtcPeer({id,on}){if(!on){closePeer(id);updateVoiceUI()}}
-async function onRtcOffer({from,sdp}){if(!voiceOn)return;try{await makePC(from,false);const pc=pcs.get(from);
+ while(q.length){const c=q.shift();if(c&&typeof c.candidate==='string')pc.addIceCandidate(new RTCIceCandidate(c)).catch(()=>{})}}
+function onRtcPeer({id,on}){if(!on){closePeer(id,true);updateVoiceUI();updateVoiceStatus()}}
+async function onRtcOffer({from,sdp}){if(!voiceOn)return;try{
+ let pc=pcs.get(from);
+ if(pc&&pc.signalingState!=='stable'){
+  const polite=user.id<from;
+  if(!polite)return;
+  await pc.setLocalDescription({type:'rollback'});
+ }
+ if(!pc){await makePC(from,false,false);pc=pcs.get(from)}
+ if(!pc)return;
  await pc.setRemoteDescription(new RTCSessionDescription(sdp));flushIce(from);
- const ans=await pc.createAnswer();await pc.setLocalDescription(ans);emit('rtc:answer',{to:from,sdp:pc.localDescription})}catch(e){}}
-async function onRtcAnswer({from,sdp}){const pc=pcs.get(from);if(!pc)return;try{await pc.setRemoteDescription(new RTCSessionDescription(sdp));flushIce(from)}catch(e){}}
-function onRtcIce({from,candidate}){const pc=pcs.get(from);if(!pc)return;if(!pc.remoteDescription){const q=iceQ.get(from)||[];q.push(candidate);iceQ.set(from,q);return}
+ const ans=await pc.createAnswer();await pc.setLocalDescription(ans);
+ const r=await emit('rtc:answer',{to:from,sdp:sdpJson(pc.localDescription)});
+ if(r&&!r.ok)log('Voice answer failed: '+r.error)}catch(e){log('Voice offer error: '+e.message)}}
+async function onRtcAnswer({from,sdp}){const pc=pcs.get(from);if(!pc)return;try{
+ if(pc.signalingState==='stable')return;
+ await pc.setRemoteDescription(new RTCSessionDescription(sdp));flushIce(from);updateVoiceStatus()}catch(e){log('Voice answer error: '+e.message)}}
+function onRtcIce({from,candidate}){if(!voiceOn||!candidate)return;const pc=pcs.get(from);
+ if(!pc||!pc.remoteDescription){const q=iceQ.get(from)||[];if(q.length<128)q.push(candidate);iceQ.set(from,q);return}
  pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(()=>{})}
 function level(an){if(!an)return 0;const b=new Uint8Array(an.frequencyBinCount);an.getByteFrequencyData(b);let s=0;for(let i=0;i<b.length;i++)s+=b[i];return s/b.length}
 function pollSpeaking(){const next=new Set();
@@ -326,8 +372,8 @@ function updateVoiceUI(){P.forEach((p,i)=>{if(!p.np)return;const spk=speaking.ha
  document.querySelectorAll('#mem .vdot').forEach(d=>d.style.visibility=speaking.has(d.dataset.id)?'visible':'hidden')}
 $('#bVoice').onclick=()=>voiceOn?leaveVoice(true):joinVoice();
 const pttEl=$('#ptt');
-pttEl.addEventListener('pointerdown',e=>{e.preventDefault();setPTT(true)});
-['pointerup','pointercancel','pointerleave'].forEach(ev=>pttEl.addEventListener(ev,()=>setPTT(false)));
+pttEl.addEventListener('pointerdown',e=>{e.preventDefault();pttEl.setPointerCapture?.(e.pointerId);setPTT(true)});
+['pointerup','pointercancel'].forEach(ev=>pttEl.addEventListener(ev,()=>setPTT(false)));
 addEventListener('keydown',e=>{if(e.code==='KeyV'&&!e.repeat&&voiceOn&&!isTyping(e.target)){setPTT(true)}});
 addEventListener('keyup',e=>{if(e.code==='KeyV')setPTT(false)});
 addEventListener('blur',()=>setPTT(false));
