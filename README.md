@@ -52,7 +52,3 @@ Client→server: `room:create|quick|join|leave|ready|profile|addBot`, `game:star
 Server→client: `room` (lobby), `state` (your private view), `ev` (animation events), `chat`.
 Disconnected players get a 6s turn clock; leaving mid-match hands your seat to a bot.
 
-## Known gaps / to replace
-- Client is vanilla Three.js in one file, not React/R3F/Zustand/Tailwind. The server protocol is client-agnostic, so a port is mechanical.
-- Models are procedural primitives and textures are canvas-drawn; audio is synthesised (swap in Howler + licensed assets).
-- No camera-sensitivity setting; instancing/LOD not implemented. Client has not been profiled on low-end devices.
